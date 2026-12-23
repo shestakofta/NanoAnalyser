@@ -47,7 +47,7 @@ IMG_TYPES = [("Снимки (TIFF, JPEG, PNG, BMP)", "*.tif *.tiff *.jpg *.jpeg 
 
 # параметры, от которых зависит результат обработки (их изменение требует повторной обработки снимка)
 PROC_KEYS = ("contrast", "denoise", "d_cut", "nm_per_px", "bar_nm", "bar_px", "edge", "halo_nm", "prim_dmin", "prim_dmax",
-             "k_hyst_lo", "k_hyst_hi", "film", "mode")
+             "k_hyst_lo", "k_hyst_hi", "film", "mode", "manual")
 ADV_KEYS = ("edge", "halo_nm", "prim_dmin", "prim_dmax", "ka", "alpha", "nf_packing", "k_hyst_lo", "k_hyst_hi", "film")
 CONTRAST_RANGE = (0.10, 0.95)
 DENOISE_RANGE = (0.2, 5.0)
@@ -565,6 +565,9 @@ class App(tk.Tk):
 
         # --- Кнопка запуска (не сворачивается)
         go = ttk.Frame(left); go.pack(fill=tk.X, pady=(12, 0))
+        self.v_manual = tk.BooleanVar(value=False)
+        ttk.Checkbutton(go, text="Полностью ручная обработка", variable=self.v_manual,
+                        command=lambda: self._mode_changed("manual")).pack(anchor="w", pady=(0, 6))
         self.btn_single = ttk.Button(go, text="Обработать отдельный снимок", command=lambda: self.start(single=True))
         self.btn_single.pack(fill=tk.X, pady=(0, 4))
         Tip(self.btn_single, "Обработать только выбранный в списке снимок с его настройками")
@@ -665,7 +668,8 @@ class App(tk.Tk):
         ttk.Radiobutton(row, text="модифицированная", variable=self.v_addcls, value="mod").pack(side=tk.LEFT)
         ttk.Label(box, style="Hint.TLabel", wraplength=wrap, justify="left",
                   text="Первичная: круг — одна частица; контур, ломаная или сплайн — область агломерата, программа "
-                       "заполнит её кругами. Пока изменения не применены, новый элемент можно перетащить мышью, "
+                       "заполнит её кругами только в автоматическом режиме. В ручном режиме контур не заполняется. "
+                       "Пока изменения не применены, новый элемент можно перетащить мышью, "
                        "а круг за край — увеличить или уменьшить.").pack(anchor="w")
 
         row = ttk.Frame(box); row.pack(fill=tk.X, pady=(6, 0))
@@ -922,12 +926,25 @@ class App(tk.Tk):
             self.v_onlymod.set(False)
         if which == "onlymod" and self.v_onlymod.get():
             self.v_nomod.set(False)
+        if which == "manual" and self.v_manual.get():
+            self.v_nomod.set(False); self.v_onlymod.set(False)
+        elif which != "manual" and (self.v_nomod.get() or self.v_onlymod.get()):
+            self.v_manual.set(False)
+        self._manual_labels()
         self.refresh_list()
+        if self.v_manual.get():
+            self.status("Ручной режим: выберите снимок и нажмите «Начать ручную разметку снимка».")
+            return
         m = self.mode()
         self.status({"full": "Режим: модифицированные и первичные частицы.",
                      "no_mod": "Режим: без поиска модифицированных — только первичные частицы и агломераты.",
                      "only_mod": "Режим: только модифицированные частицы (круги первичных не размечаются)."}[m]
                     + " Снимки нужно обработать заново.")
+
+    def _manual_labels(self):
+        manual = self.v_manual.get()
+        self.btn_single.config(text="Начать ручную разметку снимка" if manual else "Обработать отдельный снимок")
+        self.btn_start.config(text="Подготовить все снимки вручную" if manual else "▶  Начать обработку")
 
     def _3d_changed(self):
         on = bool(self.v_3d.get())
@@ -1361,7 +1378,7 @@ class App(tk.Tk):
             if not quiet:
                 messagebox.showerror(APP_TITLE, "Проверьте отсечку диаметра (число, нм).", parent=self)
             return None
-        p = dict(d_cut=dcut, density=dens, include_cut=bool(self.v_cut.get()), mode=self.mode())
+        p = dict(d_cut=dcut, density=dens, include_cut=bool(self.v_cut.get()), mode=self.mode(), manual=bool(self.v_manual.get()))
         p.update(self.adv)
         return p
 
@@ -1378,11 +1395,17 @@ class App(tk.Tk):
         if r is None:
             return True
         eff = self.params_for(f, g)
-        return any(not _same(r["params"].get(k), eff.get(k)) for k in PROC_KEYS)
+        keys = PROC_KEYS
+        if eff.get("manual") and r["params"].get("manual"):
+            keys = ("nm_per_px", "bar_nm", "bar_px", "manual")
+        return any(not _same(r["params"].get(k, False if k == "manual" else None), eff.get(k)) for k in keys)
 
     # ================================================================== проверка параметров
     def check_params(self):
         if self.busy or not self._need_current():
+            return
+        if self.v_manual.get():
+            self.status("В ручном режиме проверка автоматической сегментации не нужна.")
             return
         g = self.global_params()
         if g is None:
@@ -1456,6 +1479,13 @@ class App(tk.Tk):
             self.show(nobar[0])
             return
         todo = [f for f in scope if self.needs_processing(f, g)]
+        if not todo and g.get("manual"):
+            self.sec_edit.expand()
+            self.sec_par.collapse()
+            self.v_addcls.set("prim"); self.v_tool.set("add_circle")
+            self.nb.select(0); self.show(self.current, force=True)
+            self.status("Ручная разметка уже подготовлена; продолжайте редактирование.")
+            return
         if not todo:
             q = ("Этот снимок уже обработан с текущими настройками.\nОбработать его заново? Ручные правки на нём будут потеряны."
                  if single else "Все снимки уже обработаны с текущими настройками.\n"
@@ -1463,7 +1493,7 @@ class App(tk.Tk):
             if not messagebox.askyesno(APP_TITLE, q, parent=self):
                 return
             todo = list(scope)
-        edited = [f for f in todo if f in self.results and self._has_edits(self.results[f])]
+        edited = [f for f in todo if f in self.results and (self._has_edits(self.results[f]) or self.pending.get(f))]
         if edited and not messagebox.askyesno(
                 APP_TITLE, "На {} снимках, которые будут обработаны заново, есть ручные правки — они будут потеряны.\n"
                            "Продолжить?".format(len(edited)), parent=self):
@@ -1478,6 +1508,8 @@ class App(tk.Tk):
         self._todo = len(todo); self._done = 0; self._errors = 0; self._t_batch = time.time()
         mode_txt = {"full": "", "no_mod": "; режим: без модифицированных",
                     "only_mod": "; режим: только модифицированные"}[g["mode"]]
+        if g.get("manual"):
+            mode_txt = "; ручная разметка с нуля"
         if single:
             self.log("Старт: снимок {}{}".format(os.path.basename(todo[0]), mode_txt))
         else:
@@ -1490,7 +1522,7 @@ class App(tk.Tk):
         e = r.get("edit") or {}
         return bool(e.get("ucircles") or (e.get("del_mask") is not None and e["del_mask"].any())
                     or (e.get("add_mask") is not None and e["add_mask"].any())
-                    or any(o["cls"] != o["auto_cls"] for o in r["objects"]))
+                    or e.get("uregions") or any(o["auto_cls"] == "user" or o["cls"] != o["auto_cls"] for o in r["objects"]))
 
     def _run_batch(self, files, plist, workers):
         try:
@@ -1545,6 +1577,9 @@ class App(tk.Tk):
                         i = self.files.index(cur)
                         self.lst.selection_clear(0, tk.END); self.lst.selection_set(i); self.lst.see(i)
                         self.nb.select(0); self.show(cur, force=True)
+                        if self.results[cur]["params"].get("manual"):
+                            self.v_addcls.set("prim"); self.v_tool.set("add_circle")
+                            self.status("Ручная разметка: добавляйте круги или контуры; Enter — применить.")
                 elif kind == "preview":
                     self._end()
                     img, c, d = data
@@ -2071,6 +2106,8 @@ class App(tk.Tk):
         fg = lambda v: "{:.2f}".format(v) if v is not None and np.isfinite(v) else "—"
         l1 = "{}   {:.4f} нм/пикс ({})   контраст {:.2f}, шумоподавление {:.1f}".format(
             r["name"], r["s"], r["s_src"], P["contrast"], P["denoise"])
+        if P.get("manual"):
+            l1 += "   | ручная разметка (только видимые частицы)"
         use3d = bool(self.v_3d.get())
         parts = []
         if mode != "no_mod":
@@ -2687,7 +2724,7 @@ class App(tk.Tk):
         ml = r.setdefault("ml", {})
         ml.setdefault("base", None); ml.setdefault("doubt", set()); ml.setdefault("region", None)
         ml.setdefault("t_active", 0.0); ml.setdefault("t_last", None)
-        ml["mode"] = "scratch" if r.get("edit", {}).get("ml_scratch") else "corrected"
+        ml["mode"] = "scratch" if r["params"].get("manual") or r.get("edit", {}).get("ml_scratch") else "corrected"
         return ml
 
     def _ml_tick(self, path=None):
@@ -3110,7 +3147,9 @@ class App(tk.Tk):
         self.v_smode.set("nmpx" if p.get("nm_per_px") else "bar" if p.get("bar_nm") else "meta")
         el = p.get("element", "W"); self.v_elem.set(el if el in ELEMENTS else "Другое"); self._on_element()
         md = p.get("mode", "full")
-        self.v_nomod.set(md == "no_mod"); self.v_onlymod.set(md == "only_mod")
+        self.v_manual.set(bool(p.get("manual", False)))
+        self.v_nomod.set(md == "no_mod" and not self.v_manual.get()); self.v_onlymod.set(md == "only_mod" and not self.v_manual.get())
+        self._manual_labels()
         self.v_3d.set(bool(p.get("use_3d", True))); self._set_columns()
         if el == "Другое" or el not in npc.MATERIALS:
             self.v_density.set(str(p.get("density", "")))

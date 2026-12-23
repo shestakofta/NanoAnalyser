@@ -20,6 +20,8 @@ nanoproc.py — "мозг" программы: вся обработка сни�
 Каждую функцию можно вызывать отдельно; окно программы (app.py) просто вызывает их по очереди.
 """
 import os
+import re
+from pathlib import Path
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -59,6 +61,7 @@ DEFAULTS = dict(
     include_cut=True,    # учитывать объекты, обрезанные краем кадра (их видимую часть)
     prim_dmin=4.0,       # круги первичных мельче этого диаметра отбрасываются, нм
     prim_dmax=None,      # и не крупнее этого (None = до отсечки d_cut: первичная не больше модифицированной)
+    manual=False,        # пустая разметка, без автоматического выделения частиц
     mode="full",         # "full" — всё; "no_mod" — не искать модифицированные; "only_mod" — только модифицированные
     nf_packing=0.74,     # доля заполнения НФ шарами (плотная упаковка шаров одного размера)
     bar_px=None,         # длина линейки в пикселях, заданная вручную (красная линия на снимке)
@@ -92,16 +95,59 @@ def read_image(path):
     return gray, s
 
 
+def jeol_metadata(path):
+    """JEOL-SEM: парный TXT с длиной линейки и размером поля (без нижней подписи).
+    Возвращает None, если файл отсутствует, не является JEOL или данные несовместимы.
+    """
+    path = Path(path)
+    if path.suffix.lower() not in (".jpg", ".jpeg", ".png", ".tif", ".tiff"):
+        return None
+    try:
+        sidecar = path.with_suffix(".txt")
+        if not sidecar.is_file():
+            sidecar = path.with_suffix(".TXT")
+        data = sidecar.read_text(encoding="utf-8-sig", errors="replace")
+        fields = {}
+        for line in data.splitlines():
+            parts = line.split(maxsplit=1)
+            if len(parts) == 2:
+                fields[parts[0]] = parts[1].strip()
+        if fields.get("$CM_FORMAT") != "JEOL-SEM":
+            return None
+        # JEOL может сохранять старое название кадра в CM_TITLE даже в
+        # корректном одноимённом TXT. Проверяется пара имён файлов и геометрия.
+        match = re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(nm|um|µm|μm|mm)",
+                             fields["$$SM_MICRON_MARKER"], re.I)
+        if not match:
+            return None
+        units = {"nm": 1, "um": 1000, "µm": 1000, "μm": 1000, "mm": 1e6}
+        bar_nm = float(match[1].replace(",", ".")) * units[match[2].lower()]
+        bar_px = float(fields["$$SM_MICRON_BAR"])
+        width, height = map(int, fields["$CM_FULL_SIZE"].split())
+        with Image.open(path) as img:
+            w, h = img.size
+        if not (w == width and 0 < height <= h and 0 < bar_px <= w and
+                np.isfinite(bar_nm) and bar_nm > 0):
+            return None
+        return dict(nm_per_px=bar_nm / bar_px, width=width, height=height)
+    except (OSError, ValueError, KeyError, OverflowError):
+        return None
+
+
 def metadata_scale(path):
     """Масштаб из метаданных файла (снимки Olympus/SIS в TIFF), нм/пиксель; None — если его там нет."""
     s = None
-    if tifffile is not None and path.lower().endswith((".tif", ".tiff")):
+    if tifffile is not None and str(path).lower().endswith((".tif", ".tiff")):
         try:
             with tifffile.TiffFile(path) as t:
                 if t.is_sis and t.sis_metadata and t.sis_metadata.get("pixelsizex"):
                     s = float(t.sis_metadata["pixelsizex"]) * 1e9     # метры -> нанометры
         except Exception:
             s = None
+    if s is None:
+        jeol = jeol_metadata(path)
+        if jeol:
+            s = jeol["nm_per_px"]
     return s
 
 
@@ -263,9 +309,13 @@ def get_scale(gray, s_file, params):
     raise ValueError("Не удалось определить масштаб: в файле нет данных. Укажите нм/пиксель или длину линейки.")
 
 
-def valid_area(gray):
+def valid_area(gray, path=None):
     """Маска области анализа: всё, кроме масштабной линейки и подписи к ней."""
     v = np.ones(gray.shape, bool)
+    jeol = jeol_metadata(path) if path is not None else None
+    if jeol:
+        v[jeol["height"]:, :] = False
+        return v
     sb = find_scalebar(gray)
     if sb:
         y0, y1, x0, x1 = sb["box"]
@@ -664,7 +714,17 @@ def analyze_image(path, params, progress=None):
         if progress: progress(msg)
     gray, s_file = read_image(path)
     s, s_src = get_scale(gray, s_file, P)
-    valid = valid_area(gray)
+    valid = valid_area(gray, path)
+    if P.get("manual"):
+        # Та же структура результата, что и у автоматического анализа, но без
+        # сегментации, классификации, детекции и упаковки кругов.
+        P["mode"] = "full"
+        empty = np.zeros(gray.shape, bool)
+        return dict(path=path, name=os.path.basename(path), s=s, s_src=s_src,
+                    shape=gray.shape, lvl1=0.0, m_all=empty, valid=valid, objects=[],
+                    objmap=np.zeros(gray.shape, np.int32), params=P,
+                    agg=empty.copy(), agg_manual=empty.copy(), circles=[], comps=[],
+                    n_auto_circles=0, thin_frac=0.0, t_proc=time.time() - t0)
     step("контур вещества")
     info = {}
     m_all, D, lvl1, m0 = segment(gray, s, P, valid, info)
@@ -759,7 +819,14 @@ def build_agg(res):
     """
     P = res["params"]; s = res["s"]; e = res.get("edit", {})
     mod, irr = masks_from_objects(res)
-    agg = agglomerate_mask(res["m_all"], mod | irr, deleted_mask(res), s, P["halo_nm"])
+    if P.get("manual"):
+        agg = np.zeros(res["shape"], bool)
+        for o in res["objects"]:
+            if o["cls"] == "agg":
+                agg[o["pix"]] = True
+        agg &= ~(mod | irr)
+    else:
+        agg = agglomerate_mask(res["m_all"], mod | irr, deleted_mask(res), s, P["halo_nm"])
     if e.get("del_mask") is not None:
         agg &= ~e["del_mask"]
     return agg
@@ -772,7 +839,7 @@ def place_circles(res, mask, cap=True):
     не может быть больше модифицированной (после подгонки диаметр дополнительно ограничивается).
     """
     P = res["params"]; s = res["s"]
-    if P.get("mode") == "only_mod" or not mask.any():
+    if P.get("manual") or P.get("mode") == "only_mod" or not mask.any():
         return []
     D = res["D"].astype(np.float32) if "D" in res else None
     if D is None:
@@ -904,6 +971,9 @@ def update_agglomerates(res, region=None):
     """Пересчитывает маску агломератов и круги (после обработки или после смены класса объекта)."""
     agg = build_agg(res)
     lab = measure.label(agg)
+    if res["params"].get("manual"):
+        _finish_circles(res, agg, lab, [])
+        return res
     H, W = agg.shape
 
     def lab_at(lb, c):
@@ -973,9 +1043,16 @@ def _finish_circles(res, agg, lab, auto):
     manual = np.zeros(shape, bool)
     for (y, x, d) in e.get("ucircles", []):
         dm = disk_mask(shape, y, x, d / 2 / s)
+        cut = bool(dm[:1].any() or dm[-1:].any() or dm[:, :1].any() or dm[:, -1:].any() or (dm & ~res["valid"]).any())
+        original_area = int(dm.sum())
+        if res["params"].get("manual"):
+            dm &= res["valid"]
         new = dm & ~taken
-        frac = float(new.sum()) / max(int(dm.sum()), 1)
-        comps.append(dict(id=nid, area_nm2=float(new.sum() * s * s), cut=False, d_circles=[d], kind="circle", frac=frac))
+        # В ручной разметке каждый явно поставленный круг считается частицей,
+        # даже если он расположен внутри вручную очерченного агломерата.
+        frac = (float(dm.sum()) / max(original_area, 1) if res["params"].get("manual")
+                else float(new.sum()) / max(int(dm.sum()), 1))
+        comps.append(dict(id=nid, area_nm2=float(new.sum() * s * s), cut=cut if res["params"].get("manual") else False, d_circles=[d], kind="circle", frac=frac))
         circles.append((y, x, d, nid)); nid += 1
         taken |= dm; manual |= dm
     for rg in e.get("uregions", []):
@@ -1037,7 +1114,8 @@ def element_at(res, y, x):
     H, W = res["shape"]
     if 0 <= int(y) < H and 0 <= int(x) < W:
         oid = int(res["objmap"][int(y), int(x)])
-        if oid and res["objects"][oid - 1]["cls"] in ("mod", "irr"):
+        if oid and (res["objects"][oid - 1]["cls"] in ("mod", "irr") or
+                    (res["params"].get("manual") and res["objects"][oid - 1]["cls"] == "agg")):
             return ("object", res["objects"][oid - 1])
     return None
 
@@ -1054,7 +1132,12 @@ def _new_object(res, m, cls):
     f["cls"] = cls; f["auto_cls"] = "user"; f["id"] = len(res["objects"]) + 1
     ys, xs = np.nonzero(m)
     f["pix"] = (ys.astype(np.int32), xs.astype(np.int32))
-    res["objmap"][m & (res["objmap"] == 0)] = f["id"]
+    available = res["objmap"] == 0
+    if res["params"].get("manual"):
+        for old in res["objects"]:
+            if old["cls"] == "del":
+                available |= res["objmap"] == old["id"]
+    res["objmap"][m & available] = f["id"]
     res["objects"].append(f)
     return f
 
@@ -1125,9 +1208,15 @@ def apply_edits(res, ops):
                     o["cls"] = "del"
         elif kind == "add":
             sh = op["shape"]; m = shape_mask(shape, sh)
+            if P.get("manual"):
+                m &= res["valid"]
+                if sh[0] == "circle":
+                    x, y = int(sh[1]), int(sh[2])
+                    if not (0 <= y < shape[0] and 0 <= x < shape[1] and res["valid"][y, x]):
+                        continue
             if not m.any():
                 continue
-            big = sh[0] == "circle" and 2 * sh[3] * s >= P["d_cut"]
+            big = not P.get("manual") and sh[0] == "circle" and 2 * sh[3] * s >= P["d_cut"]
             if op["cls"] == "mod" or big:
                 # круг не меньше отсечки не может быть первичной частицей: он становится модифицированной
                 # (в режиме «без модифицированных» — НФ)
@@ -1138,8 +1227,8 @@ def apply_edits(res, ops):
             else:                                         # область агломерата: заполнить кругами
                 e["del_mask"] = del_mask                  # кругами заполняется только часть вне контура
                 free = m & ~build_agg(res) & ~_manual_mask(res)
-                cs = place_circles(res, free) if free.any() else []
-                if free.any() and not cs:
+                cs = place_circles(res, free) if free.any() and not P.get("manual") else []
+                if free.any() and not cs and not P.get("manual"):
                     cs = [(c[0], c[1], c[2]) for c in pack_components(free, s, P["prim_dmin"] or 4.0, dmax)]
                 regs.append(dict(mask=m, circles=cs))
 
@@ -1215,7 +1304,9 @@ def preview_contour(path, params):
     P = dict(DEFAULTS); P.update(params or {})
     gray, s_file = read_image(path)
     s, s_src = get_scale(gray, s_file, P)
-    valid = valid_area(gray)
+    if P.get("manual"):
+        return Image.fromarray(np.clip(gray, 0, 255).astype(np.uint8)).convert("RGB"), s
+    valid = valid_area(gray, path)
     m_all, D, lvl1, m0 = segment(gray, s, P, valid)
     a = np.stack([gray] * 3, -1).astype(float)
     e = m_all ^ ndi.binary_erosion(m_all)
@@ -1282,7 +1373,10 @@ def compute_masses(res, density, pooled=None):
     M_irr = sum(o["mass_g"] for o in irrs)
     d = np.array([c[2] for c in res["circles"]])
     own = (float(np.sqrt((d ** 2).mean())), float(np.mean(d ** 3) ** (1 / 3))) if len(d) >= 50 else None
-    if s > 1.2 and pooled:
+    if P.get("manual"):
+        d20, d30, src = ((float(np.sqrt((d ** 2).mean())), float(np.mean(d ** 3) ** (1 / 3)), "ручные круги")
+                         if d.size else (np.nan, np.nan, "нет размеченных кругов"))
+    elif s > 1.2 and pooled:
         d20, d30, src = pooled[0], pooled[1], "сводные (снимки с разрешением лучше 1 нм/пикс)"
     elif own:
         d20, d30, src = own[0], own[1], "свои"
@@ -1299,6 +1393,9 @@ def compute_masses(res, density, pooled=None):
         if c.get("kind") == "circle":            # добавленная вручную частица: одна частица × доля вне контура
             f = c.get("frac", 1.0)
             c["n3d"] = f; c["mass_flat_g"] *= f; c["mass_3d_g"] = c["mass_flat_g"]
+        elif P.get("manual"):
+            c["n3d"] = len(c["d_circles"])
+            c["mass_3d_g"] = c["mass_flat_g"]
         else:
             c["n3d"] = P["ka"] * (c["area_nm2"] / Ap) ** P["alpha"]
             c["mass_3d_g"] = c["n3d"] * rho * np.pi * d30 ** 3 / 6
